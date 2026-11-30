@@ -1,0 +1,46 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { agruparVentas, detectarColumnas, resumenCampana, SANT_ELOI } from '../src/lib/campanas.js';
+
+test('el catálogo del TPV no se interpreta como ventas', () => {
+  const filas = [['Listado de Articulos'], [], ['ID', 'NOMBRE', 'PVP1', 'COSTE'], ['5124', 'SANT ELOI', 20, 10]];
+  const columnas = detectarColumnas(filas);
+  assert.equal(columnas.cabecera, 2);
+  assert.equal(columnas.unidades, -1);
+  assert.equal(agruparVentas(filas, columnas), null);
+});
+
+test('agrupa ventas y devoluciones por código y excluye totales del informe', () => {
+  const filas = [
+    ['Ventas del 01/12/2026'], ['Codi', 'Article', 'Unitats venudes', 'Import total'],
+    ['5124', 'SANT ELOI', '10', '1.250,50 €'], ['5124', 'SANT ELOI', -1, '-125,05'],
+    ['4259', 'Otro artículo', 3, ''], ['', 'Total general', 12, '1.125,45'],
+    ['5124', 'SANT ELOI', 'n/d', '0'],
+  ];
+  const columnas = detectarColumnas(filas);
+  const resultado = agruparVentas(filas, columnas);
+  assert.deepEqual(resultado, { omitidas: 1, productos: [
+    { clave: 'codigo:5124', producto: 'SANT ELOI', codigo: '5124', unidades: 9, importe: 1125.45 },
+    { clave: 'codigo:4259', producto: 'Otro artículo', codigo: '4259', unidades: 3, importe: null },
+  ] });
+  assert.throws(() => agruparVentas(filas, { ...columnas, importe: columnas.unidades }), /columna distinta/);
+});
+
+test('cuadra la edición de Sant Eloi por nombre y código TPV y conserva recuentos cero', () => {
+  const campana = {
+    titulo: SANT_ELOI,
+    compras: [{ importe: '50.35' }, { importe: '10.22' }],
+    produccion: [{ producto: SANT_ELOI, unidades: '12' }],
+    sobrantes: [{ producto: 'Sant Eloi', unidades: '0' }],
+    ventas: { productos: [
+      { codigo: '5124', producto: 'SANT ELOI', unidades: 8, importe: 160 },
+      { codigo: '0002', producto: 'Tortell', productoCampana: SANT_ELOI, unidades: 2, importe: 40 },
+    ] },
+  };
+  assert.deepEqual(resumenCampana(campana), {
+    compras: 60.57, producidas: 12, vendidas: 10, previstas: 2, contadas: 0, importe: 200,
+    detalle: [{ producto: SANT_ELOI, producidas: 12, vendidas: 10, previstas: 2, contadas: 0, diferencia: -2, importe: 200 }],
+  });
+  assert.equal(resumenCampana({ ...campana, ventas: null }).previstas, null);
+  assert.equal(resumenCampana({ ...campana, sobrantes: [] }).contadas, null);
+});

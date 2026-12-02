@@ -7,7 +7,7 @@ const cantidadFormato = new Intl.NumberFormat("es-ES", { maximumFractionDigits: 
 const euros = new Intl.NumberFormat("es-ES", { style: "currency", currency: "EUR" });
 const normalizar = valor => String(valor || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim().replace(/\s+/g, " ");
 const unidades = { u: "unidad", ud: "unidad", uds: "unidad", unidades: "unidad", kgs: "kg", gr: "g", lt: "l", litros: "l", cajas: "caja", paquetes: "paquete", bolsas: "bolsa", botellas: "botella", bandejas: "bandeja" };
-const nuevaLinea = () => ({ codigo: "", descripcion: "", cantidad: "", unidad: "unidad", precio_proveedor: "" });
+const nuevaLinea = () => ({ codigo: "", descripcion: "", cantidad: "", unidad: "unidad", precio_proveedor: "", iva: "" });
 
 function totalLinea(linea) {
   if (linea.precio_proveedor == null || linea.precio_proveedor === "" || linea.cantidad === "") return null;
@@ -23,7 +23,7 @@ export async function leerCompraRecepcion(archivo, proveedores, onProgreso) {
   const analisis = analizarDocumentoIA(lectura);
   const lineas = (analisis.lineas || []).map(l => ({
     codigo: l.codigo || "", descripcion: l.descripcion, cantidad: l.cantidad,
-    unidad: l.unidad || "unidad", precio_proveedor: Number(l.precio_unitario) > 0 ? l.precio_unitario : "",
+    unidad: l.unidad || "unidad", iva: l.iva ?? "", precio_proveedor: Number(l.precio_unitario) > 0 ? l.precio_unitario : "",
   }));
   if (!lineas.length) {
     for (const linea of lectura.lineas || []) {
@@ -35,6 +35,44 @@ export async function leerCompraRecepcion(archivo, proveedores, onProgreso) {
     }
   }
   return { lectura, analisis, compra: { numero: analisis.numero_albaran || "", fecha: analisis.fecha_albaran || "", lineas, validado: false } };
+}
+
+async function sincronizarCatalogo(compra, proveedorId) {
+  const catalogo = [];
+  for (let offset = 0; ; offset += 200) {
+    const { data, error } = await supabase.from("catalogo_proveedores").select("*").eq("proveedor_id", proveedorId).order("id").range(offset, offset + 199);
+    if (error) throw error;
+    catalogo.push(...data);
+    if (data.length < 200) break;
+  }
+  const avisos = [];
+  const unidadNormal = v => unidades[normalizar(v)] || normalizar(v);
+  for (const l of compra.lineas) {
+    if (l.precio_proveedor == null || !Number.isFinite(l.precio_proveedor) || l.precio_proveedor <= 0) continue;
+    const codigo = normalizar(l.codigo);
+    const porCodigo = codigo ? catalogo.filter(a => normalizar(a.codigo_proveedor) === codigo) : [];
+    const porNombre = catalogo.filter(a => normalizar(a.producto) === normalizar(l.descripcion) && (!codigo || !a.codigo_proveedor || normalizar(a.codigo_proveedor) === codigo));
+    const candidatos = porCodigo.length ? porCodigo : porNombre;
+    if (candidatos.length > 1) { avisos.push(l.descripcion + ": varios artículos coincidentes"); continue; }
+    const a = candidatos[0];
+    if (a?.fecha_precio && a.fecha_precio > compra.fecha) continue;
+    if (a && ((a.unidad && unidadNormal(a.unidad) !== unidadNormal(l.unidad)) || Number(a.cantidad_formato || 1) > 1)) {
+      avisos.push(l.descripcion + ": comprobar formato del catálogo"); continue;
+    }
+    if (!a && catalogo.some(x => normalizar(x.producto).includes(normalizar(l.descripcion)) || normalizar(l.descripcion).includes(normalizar(x.producto)))) {
+      avisos.push(l.descripcion + ": posible artículo existente"); continue;
+    }
+    const iva = l.iva == null || l.iva === "" ? a?.iva : Number(l.iva) / 100;
+    if (iva == null || !Number.isFinite(Number(iva)) || Number(iva) < 0 || Number(iva) > 0.21) { avisos.push(l.descripcion + ": falta confirmar IVA"); continue; }
+    const precio = l.precio_proveedor;
+    const conIva = Number((precio * (1 + Number(iva))).toFixed(6));
+    const cambios = { precio_sin_iva: precio, iva: Number(iva), precio_con_iva: conIva, precio_unitario: conIva, cantidad_formato: 1, unidad: unidadNormal(l.unidad), fecha_precio: compra.fecha, updated_at: new Date().toISOString() };
+    const consulta = a ? supabase.from("catalogo_proveedores").update(cambios).eq("id", a.id) : supabase.from("catalogo_proveedores").insert({ ...cambios, proveedor_id: proveedorId, producto: l.descripcion, codigo_proveedor: l.codigo || null, activo: true });
+    const { data, error } = await consulta.select("*").single();
+    if (error) { avisos.push(l.descripcion + ": " + error.message); continue; }
+    if (a) Object.assign(a, data); else catalogo.push(data);
+  }
+  return avisos;
 }
 
 function acumular(registros, anio, proveedor) {
@@ -142,7 +180,7 @@ export default function ComprasRecepcion({ registros, proveedores, recargar, abr
       fecha: revision.fecha, numero: revision.numero.trim(), validado: true,
       lineas: revision.lineas.map(l => ({
         codigo: l.codigo.trim(), descripcion: l.descripcion.trim(), unidad: l.unidad.trim(),
-        cantidad: Number(l.cantidad), precio_proveedor: l.precio_proveedor === "" || l.precio_proveedor == null ? null : Number(l.precio_proveedor), importe: totalLinea(l),
+        iva: l.iva === "" || l.iva == null ? null : Number(l.iva), cantidad: Number(l.cantidad), precio_proveedor: l.precio_proveedor === "" || l.precio_proveedor == null ? null : Number(l.precio_proveedor), importe: totalLinea(l),
       })),
     };
     setProcesando(true);
@@ -154,10 +192,11 @@ export default function ComprasRecepcion({ registros, proveedores, recargar, abr
       consulta = revision.anterior ? consulta.eq("compra_albaran", JSON.stringify(revision.anterior)) : consulta.is("compra_albaran", null);
       const { error } = await consulta.select("id").single();
       if (error) throw error;
+      const avisos = await sincronizarCatalogo(compra, revision.proveedor);
       setRevision(null);
       await recargar();
-      setMensaje("Albarán validado e incluido en el acumulado.");
-      if (solicitud) cerrar();
+      setMensaje(avisos.length ? "Albarán validado. Precios pendientes de revisar: " + avisos.join("; ") : "Albarán validado y precios sincronizados con catálogo y comparador.");
+      if (solicitud && !avisos.length) cerrar();
     } catch (error) {
       setMensaje(error.code === "23505" ? "Ya hay un albarán validado de ese proveedor con el mismo número y año." : error.message);
     } finally {
@@ -240,13 +279,14 @@ export default function ComprasRecepcion({ registros, proveedores, recargar, abr
         <label>Nº de albarán<input required value={revision.numero} onChange={e => setRevision({ ...revision, numero: e.target.value })}/></label>
       </div>
       <div className="tabla-responsive"><table>
-        <thead><tr><th>Código</th><th>Artículo</th><th>Cantidad</th><th>Unidad</th><th>Precio del proveedor (€ por unidad)</th><th>Total de línea</th><th></th></tr></thead>
+        <thead><tr><th>Código</th><th>Artículo</th><th>Cantidad</th><th>Unidad</th><th>Precio del proveedor (€ por unidad)</th><th>IVA %</th><th>Total de línea</th><th></th></tr></thead>
         <tbody>{revision.lineas.map((l, i) => <tr key={i}>
           <td><input aria-label={`Código de línea ${i + 1}`} value={l.codigo} onChange={e => cambiarLinea(i, "codigo", e.target.value)}/></td>
           <td><input required aria-label={`Artículo de línea ${i + 1}`} value={l.descripcion} onChange={e => cambiarLinea(i, "descripcion", e.target.value)}/></td>
           <td><input required type="number" step="any" aria-label={`Cantidad de línea ${i + 1}`} value={l.cantidad} onChange={e => cambiarLinea(i, "cantidad", e.target.value)}/></td>
           <td><input required aria-label={`Unidad de línea ${i + 1}`} value={l.unidad} onChange={e => cambiarLinea(i, "unidad", e.target.value)}/></td>
           <td><input type="number" step="any" aria-label={`Precio del proveedor de línea ${i + 1}`} value={l.precio_proveedor ?? ""} onChange={e => cambiarLinea(i, "precio_proveedor", e.target.value)}/></td>
+          <td><input type="number" min="0" max="21" step="any" aria-label={`IVA de línea ${i + 1}`} value={l.iva ?? ""} onChange={e => cambiarLinea(i, "iva", e.target.value)}/></td>
           <td>{totalLinea(l) == null ? "Sin importe" : euros.format(totalLinea(l))}</td>
           <td><button type="button" aria-label={`Quitar línea ${i + 1}`} onClick={() => setRevision({ ...revision, lineas: revision.lineas.filter((_, indice) => i !== indice) })}>Quitar</button></td>
         </tr>)}</tbody>

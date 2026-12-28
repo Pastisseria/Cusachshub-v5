@@ -2,6 +2,7 @@ import {useEffect,useMemo,useRef,useState} from 'react';
 import {supabase} from '../supabase.js';
 import {AREAS,UNITS,PAYMENTS,DAY_COLORS,DEFAULT_COLORS,dayColor,today,newOrder,newLine,fmtQty,dateLabel,sections,ready,visibleLines,orderState,sortedOrders,normalizeOrder,totals,changeAreaReady,nextDemoNumber,demoOrders} from '../lib/encarrecsBotiga.js';
 import {printOrders} from '../lib/encarrecsPrint.js';
+import {downloadOrdersExcel,exportableOrders} from '../lib/encarrecsExcel.js';
 import './encarrecsBotiga.css';
 
 const TABLE='encarrecs_botiga', COLORS='encarrecs_botiga_colors';
@@ -11,7 +12,7 @@ const keys=Object.keys(AREAS);
 const orderKey=o=>o.id;
 
 function OrderForm({value,onChange,onSave,onClose,busy}){
-  const set=(field,v)=>onChange({...value,[field]:v});
+  const set=(field,v)=>onChange({...value,[field]:v,...(field==='data_recollida'&&v>=today()&&value.estat==='lliurat'?{estat:'actiu'}:{})});
   function line(id,field,v){
     onChange({...value,linies:value.linies.map(l=>l.id===id?{...l,[field]:v,preparat:false}:l)});
   }
@@ -25,6 +26,7 @@ function OrderForm({value,onChange,onSave,onClose,busy}){
       <label>Hora de recollida<input type="time" value={value.hora_recollida?.slice(0,5)||''} onChange={e=>set('hora_recollida',e.target.value)}/></label>
       <label>Campanya<input placeholder="Nadal, Cap d’any, Reis…" value={value.campanya} onChange={e=>set('campanya',e.target.value)}/></label>
       <label>Pagament<select value={value.pagament} onChange={e=>set('pagament',e.target.value)}>{Object.entries(PAYMENTS).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
+      {value.data_recollida<today()&&<label>Encàrrec històric<select value={value.estat} onChange={e=>set('estat',e.target.value)}><option value="actiu">Pendent / en preparació</option><option value="lliurat">Ja lliurat</option></select></label>}
       <label className="eb-wide">Observacions generals / al·lèrgies<textarea rows="2" value={value.notes} onChange={e=>set('notes',e.target.value)}/></label>
     </div>
     <h3>Productes de l'encàrrec</h3>
@@ -42,11 +44,15 @@ function OrderForm({value,onChange,onSave,onClose,busy}){
 }
 
 export default function EncarrecsBotiga(){
-  const [date,setDate]=useState(today),[year,setYear]=useState(String(today().slice(0,4))),[history,setHistory]=useState(false);
-  const [demo,setDemo]=useState(false),[samples,setSamples]=useState(()=>[...demoOrders('2026-12-31'),demoOrders('2027-01-01')[0]]),[demoColors,setDemoColors]=useState(DEFAULT_COLORS);
+  const [date,setDate]=useState(today),[year,setYear]=useState(String(today().slice(0,4))),[view,setView]=useState('day'),[endDate,setEndDate]=useState(today);
+  const history=view==='year',range=view==='range';
+  const start=history?year+'-01-01':date,end=history?year+'-12-31':range?endDate:date;
+  const inPeriod=o=>o.data_recollida>=start&&o.data_recollida<=end;
+  const periodTitle=start===end?dateLabel(start):dateLabel(start)+' – '+dateLabel(end);
+  const [demo,setDemo]=useState(false),[samples,setSamples]=useState(()=>[...demoOrders('2026-12-24'),...demoOrders('2026-12-31'),demoOrders('2027-01-01')[0]]),[demoColors,setDemoColors]=useState(DEFAULT_COLORS);
   const [rows,setRows]=useState([]),[colors,setColors]=useState(DEFAULT_COLORS);
   const [tab,setTab]=useState('botiga'),[sort,setSort]=useState('number'),[query,setQuery]=useState(''),[campaign,setCampaign]=useState('');
-  const [status,setStatus]=useState('all'),[format,setFormat]=useState('A4');
+  const [status,setStatus]=useState('all'),[format,setFormat]=useState('A4'),[exporting,setExporting]=useState(false);
   const [draft,setDraft]=useState(null),[editing,setEditing]=useState(false),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true),[error,setError]=useState(''),[notice,setNotice]=useState('');
   const loadSeq=useRef(0);
   const area=AREAS[tab]?tab:null;
@@ -57,7 +63,7 @@ export default function EncarrecsBotiga(){
     if(demo){setLoading(false);return;}
     setLoading(true);setError('');setRows([]);
     try{
-      const start=history?year+'-01-01':date,end=history?year+'-12-31':date;
+      if(start>end)throw Error('La data final ha de ser igual o posterior a la inicial.');
       let list=[], offset=0;
       for(;;){
         const {data,error:e}=await supabase.from(TABLE).select('*').gte('data_recollida',start).lte('data_recollida',end).order('data_recollida').order('numero').range(offset,offset+499);
@@ -70,8 +76,9 @@ export default function EncarrecsBotiga(){
     }catch(e){if(seq===loadSeq.current)setError(textError(e));}
     finally{if(seq===loadSeq.current)setLoading(false);}
   }
-  useEffect(()=>{void reload();return()=>{loadSeq.current++;};},[date,history,year,demo]);
-  const source=demo?samples.filter(o=>history?o.data_recollida.startsWith(year):o.data_recollida===date):rows;
+  useEffect(()=>{void reload();return()=>{loadSeq.current++;};},[start,end,demo]);
+  const source=(demo?samples:rows).filter(inPeriod);
+  const excelRows=exportableOrders(source,campaign);
   const shown=useMemo(()=>sortedOrders(source.filter(o=>
     (!area||sections(o).includes(area))&&
     (status==='cancelled'?o.estat==='cancel_lat':o.estat!=='cancel_lat'&&(status==='all'||(status==='pending'&&o.estat==='actiu'&&!ready(o,area))||(status==='ready'&&o.estat==='actiu'&&ready(o,area))||(status==='delivered'&&o.estat==='lliurat')))&&
@@ -80,14 +87,14 @@ export default function EncarrecsBotiga(){
   ),sort),[source,area,campaign,query,status,sort]);
   const report=totals(shown,area);
   const counts=source.filter(o=>o.estat!=='cancel_lat');
-  function openNew(){setEditing(false);setDraft(newOrder(date));setError('');setNotice('');}
+  function openNew(){setEditing(false);setDraft(newOrder(date>=start&&date<=end?date:start));setError('');setNotice('');}
   function edit(o){setEditing(true);setDraft(structuredClone(o));setError('');setNotice('');}
   function closeDraft(){if(window.confirm('Tancar l’edició sense desar els canvis?'))setDraft(null);}
   async function persist(value,isEdit=true,close=false){
     if(busy)return;
     setBusy(true);setError('');setNotice('');
     try{
-      const payload=normalizeOrder(value);
+      const payload=normalizeOrder(value.estat==='lliurat'?changeAreaReady(value,null,true):value);
       if(demo){
         if(!isEdit&&payload.numero===null)payload.numero=nextDemoNumber(samples,payload.data_recollida);
         if(samples.some(o=>o.id!==payload.id&&o.numero===payload.numero&&o.data_recollida===payload.data_recollida))throw Error('Aquest número ja existeix per a aquesta data.');
@@ -107,7 +114,7 @@ export default function EncarrecsBotiga(){
         if(!data)throw Error('L’encàrrec ha canviat en un altre dispositiu. Actualitza i torna a editar-lo.');
         setRows(old=>isEdit?old.map(o=>o.id===data.id?data:o):[...old,data]);
       }
-      if(close){setDraft(null);if(!history&&value.data_recollida!==date)setDate(value.data_recollida);else if(history&&!value.data_recollida.startsWith(year))setYear(value.data_recollida.slice(0,4));}
+      if(close){setDraft(null);if(!inPeriod(value)){setDate(value.data_recollida);setView('day');}}
       setNotice(demo?'Canvi desat només en aquesta prova.':'Canvi desat correctament.');
     }catch(e){setError(textError(e));}
     finally{setBusy(false);}
@@ -134,26 +141,32 @@ export default function EncarrecsBotiga(){
   function changeDemo(){
     if(draft&&!window.confirm('Tancar l’edició sense desar?'))return;
     setDraft(null);setRows([]);setError('');setNotice('');setDemo(!demo);
-    if(!demo){setDate('2026-12-31');setHistory(false);}
+    if(!demo){setDate('2026-12-24');setView('day');}
     else setDate(today());
   }
   function print(mode,one){
     const printable=(one?[one]:shown).filter(o=>o.estat!=='cancel_lat');
     if(!printable.length){setError('No hi ha encàrrecs per imprimir.');return;}
-    try{printOrders({orders:printable,area,colors:colorMap,format,mode,heading:(demo?'PROVA · ':'')+(area?AREAS[area].name:tab==='totals'?'Totals':'Botiga')+' · '+(one?dateLabel(one.data_recollida):history?year:dateLabel(date))});}catch(e){setError(textError(e));}
+    try{printOrders({orders:printable,area,colors:colorMap,format,mode,heading:(demo?'PROVA · ':'')+(area?AREAS[area].name:tab==='totals'?'Totals':'Botiga')+' · '+(one?dateLabel(one.data_recollida):periodTitle)});}catch(e){setError(textError(e));}
+  }
+  async function exportExcel(){
+    if(exporting||loading||!excelRows.length)return;
+    setExporting(true);setError('');setNotice('');
+    try{await downloadOrdersExcel(excelRows,{start,end,campaign,demo});setNotice('Excel generat amb tots els departaments del període seleccionat.');}
+    catch(e){setError(textError(e));}finally{setExporting(false);}
   }
   return <section className="eb">
     <div className="eb-heading"><div><h1>Encàrrecs Botiga</h1><p>Recollida i preparació per número i departament.</p></div><div className="eb-actions"><button disabled={busy} onClick={changeDemo}>{demo?'Sortir de la prova':'Mode prova'}</button><button className="eb-primary" disabled={busy||!!draft||(!demo&&loading)} onClick={openNew}>+ Nou encàrrec</button></div></div>
-    {demo&&<div className="eb-banner">MODE PROVA · dades fictícies, no es desen a Supabase. Pots editar, crear, marcar i imprimir.</div>}
+    {demo&&<div className="eb-banner">MODE PROVA · dades fictícies, no es desen a Supabase. Pots editar, crear, marcar, imprimir i exportar a Excel. Exemples del 24/12, 31/12 i 01/01.</div>}
     <div className="eb-filter">
-      <label>Vista<select value={history?'year':'day'} disabled={busy||!!draft} onChange={e=>{setHistory(e.target.value==='year');setYear(date.slice(0,4));}}><option value="day">Dia de recollida</option><option value="year">Històric anual</option></select></label>
-      {history?<label>Any<input type="number" min="1900" max="9999" value={year} disabled={busy||!!draft} onChange={e=>{if(/^\d{4}$/.test(e.target.value))setYear(e.target.value);}}/></label>:<><label>Data<input type="date" value={date} disabled={busy||!!draft} onChange={e=>e.target.value&&setDate(e.target.value)}/></label><label>Color del dia<select style={{background:dateColor.bg}} value={colorMap[date]||'blanc'} disabled={busy||loading||!!draft} onChange={e=>saveColor(e.target.value)}>{Object.entries(DAY_COLORS).map(([k,c])=><option key={k} value={k}>{c.name}</option>)}</select></label></>}
+      <label>Vista<select value={view} disabled={busy||!!draft} onChange={e=>{setView(e.target.value);setYear(date.slice(0,4));if(endDate<date)setEndDate(date);}}><option value="day">Dia de recollida</option><option value="range">Període de dates</option><option value="year">Històric anual</option></select></label>
+      {history?<label>Any<select value={year} disabled={busy||!!draft} onChange={e=>setYear(e.target.value)}>{Array.from({length:Math.max(Number(today().slice(0,4))+2,Number(year))-1999},(_,i)=>2000+i).reverse().map(y=><option key={y} value={y}>{y}</option>)}</select></label>:<><label>{range?'Des de':'Data'}<input type="date" value={date} disabled={busy||!!draft} onChange={e=>{if(e.target.value){setDate(e.target.value);if(range&&e.target.value>endDate)setEndDate(e.target.value);}}}/></label>{range?<label>Fins a<input type="date" min={date} value={endDate} disabled={busy||!!draft} onChange={e=>e.target.value>=date&&setEndDate(e.target.value)}/></label>:<label>Color del dia<select style={{background:dateColor.bg}} value={colorMap[date]||'blanc'} disabled={busy||loading||!!draft} onChange={e=>saveColor(e.target.value)}>{Object.entries(DAY_COLORS).map(([k,c])=><option key={k} value={k}>{c.name}</option>)}</select></label>}</>}
       <label>Cercar<input placeholder="Núm., client o producte" value={query} onChange={e=>setQuery(e.target.value)}/></label><label>Campanya<input placeholder="Totes" value={campaign} onChange={e=>setCampaign(e.target.value)}/></label>
       <button disabled={busy||loading||!!draft} onClick={reload}>Actualitzar</button>
     </div>
     <div className="eb-stats"><span><strong>{counts.length}</strong> Encàrrecs</span><span><strong>{counts.filter(o=>o.estat==='actiu'&&!ready(o)).length}</strong> Pendents</span><span><strong>{counts.filter(o=>o.estat==='actiu'&&ready(o)).length}</strong> Preparats</span><span><strong>{counts.filter(o=>o.estat==='lliurat').length}</strong> Lliurats</span></div>
     <nav className="eb-tabs" aria-label="Departaments">{tabs.map(([k,n])=><button key={k} type="button" aria-pressed={tab===k} style={{background:AREAS[k]?.color||(k==='botiga'?'#f8ebbb':'#eee'),color:AREAS[k]?.ink||'#333'}} onClick={()=>{setTab(k);setStatus('all');}}>{n}</button>)}</nav>
-    <div className="eb-filter eb-print-tools"><label>Estat<select value={status} onChange={e=>setStatus(e.target.value)}><option value="all">Tots (sense cancel·lats)</option><option value="pending">Pendents</option><option value="ready">Preparats</option><option value="delivered">Lliurats</option><option value="cancelled">Cancel·lats</option></select></label><label>Ordenar<select value={sort} onChange={e=>setSort(e.target.value)}><option value="number">Per número</option><option value="time">Per hora</option></select></label><label>Paper<select value={format} onChange={e=>setFormat(e.target.value)}><option>A4</option><option>A3</option></select></label><button disabled={loading||!shown.length} onClick={()=>print(tab==='totals'?'totals':'board')}>Imprimir {tab==='totals'?'totals':'llistat'}</button><button disabled={loading||!shown.length} onClick={()=>print('tickets')}>Imprimir fitxes</button></div>
+    <div className="eb-filter eb-print-tools"><label>Estat<select value={status} onChange={e=>setStatus(e.target.value)}><option value="all">Tots (sense cancel·lats)</option><option value="pending">Pendents</option><option value="ready">Preparats</option><option value="delivered">Lliurats</option><option value="cancelled">Cancel·lats</option></select></label><label>Ordenar<select value={sort} onChange={e=>setSort(e.target.value)}><option value="number">Per número</option><option value="time">Per hora</option></select></label><label>Paper<select value={format} onChange={e=>setFormat(e.target.value)}><option>A4</option><option>A3</option></select></label><button disabled={loading||!shown.length} onClick={()=>print(tab==='totals'?'totals':'board')}>Imprimir {tab==='totals'?'totals':'llistat'}</button><button disabled={loading||!shown.length} onClick={()=>print('tickets')}>Imprimir fitxes</button><button className="eb-excel" title="Tots els departaments del període i campanya, sense cancel·lats" disabled={exporting||loading||!excelRows.length} onClick={exportExcel}>{exporting?'Generant…':'Excel · tots els productes'}</button></div>
     {error&&<div className="eb-error" role="alert">{error}</div>}{notice&&<div className="eb-notice" role="status">{notice}</div>}
     {draft&&<OrderForm value={draft} onChange={setDraft} busy={busy} onSave={()=>persist(draft,editing,true)} onClose={closeDraft}/>}
     {loading&&!demo?<p role="status">Carregant encàrrecs…</p>:tab==='totals'?<div className="eb-table"><table><thead><tr>{['Departament','Producte','Unitat','Total','Preparat','Pendent'].map(v=><th key={v}>{v}</th>)}</tr></thead><tbody>{report.map((t,i)=><tr key={i}><td>{AREAS[t.area].name}</td><td>{t.producte}</td><td>{t.unitat}</td><td>{fmtQty(t.total)}</td><td>{fmtQty(t.preparat)}</td><td>{fmtQty(Math.max(0,t.total-t.preparat))}</td></tr>)}</tbody></table>{!report.length&&<p>No hi ha productes en aquesta selecció.</p>}</div>:<div className="eb-board">

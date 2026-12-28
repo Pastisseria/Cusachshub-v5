@@ -74,6 +74,40 @@ export function productoCampana(fila, titulo) {
   return fila.producto;
 }
 
+// Las compras anteriores guardaban importe como total de línea. No se modifican
+// hasta que el usuario indique expresamente cómo introdujo dicho importe.
+export function importeCompra(fila) {
+  const importe = leerNumero(fila.importe);
+  const cantidad = leerNumero(fila.cantidad);
+  if (importe === null || importe < 0) return null;
+  if (fila.tipoImporte !== 'unitario') return redondearEuros(importe);
+  if (cantidad === null || cantidad < 0) return null;
+  const total = cantidad * importe;
+  return Math.round((total + Number.EPSILON * Math.max(1, total)) * 100) / 100;
+}
+
+export function precioUnitarioCompra(fila) {
+  const importe = leerNumero(fila.importe);
+  const cantidad = leerNumero(fila.cantidad);
+  if (importe === null || importe < 0) return null;
+  if (fila.tipoImporte === 'unitario') return importe;
+  return cantidad > 0 ? importe / cantidad : null;
+}
+
+export function agruparCompras(filas) {
+  const grupos = new Map();
+  for (const fila of filas) {
+    const proveedor = String(fila.proveedor ?? '').trim() || 'Sin proveedor';
+    const clave = normalizar(proveedor);
+    const grupo = grupos.get(clave) ?? { proveedor, filas: [], total: 0 };
+    grupo.filas.push(fila);
+    const importe = importeCompra(fila);
+    grupo.total = grupo.total === null || importe === null ? null : redondearEuros(grupo.total + importe);
+    grupos.set(clave, grupo);
+  }
+  return [...grupos.values()];
+}
+
 export function resumenCampana(campana) {
   const productos = new Map();
   for (const [campo, filas] of [
@@ -108,11 +142,24 @@ export function resumenCampana(campana) {
     : null;
   return {
     detalle,
-    compras: redondearEuros(campana.compras.reduce((total, fila) => total + Number(fila.importe), 0)),
+    compras: campana.compras.some((fila) => importeCompra(fila) === null) ? null :
+      redondearEuros(campana.compras.reduce((total, fila) => total + importeCompra(fila), 0)),
     producidas: redondear(detalle.reduce((total, fila) => total + fila.producidas, 0)),
     vendidas: ventas ? redondear(detalle.reduce((total, fila) => total + fila.vendidas, 0)) : null,
     previstas: ventas ? redondear(detalle.reduce((total, fila) => total + fila.previstas, 0)) : null,
     contadas: campana.sobrantes.length ? redondear(detalle.reduce((total, fila) => total + (fila.contadas ?? 0), 0)) : null,
     importe,
   };
+}
+
+
+export function balanceEconomico(campana) {
+  const { compras, importe: ventas } = resumenCampana(campana);
+  const porRevisar = campana.compras.filter((fila) => !['unitario', 'total'].includes(fila.tipoImporte)).length;
+  const costes = (campana.personal ?? []).map((fila) => leerNumero(fila.coste));
+  const personal = costes.some((valor) => valor === null || valor < 0)
+    ? null : redondearEuros(costes.reduce((total, valor) => total + valor, 0));
+  return { compras, ventas, personal, porRevisar,
+    beneficio: [compras, ventas, personal].some((valor) => valor === null) || porRevisar
+      ? null : redondearEuros(ventas - compras - personal) };
 }

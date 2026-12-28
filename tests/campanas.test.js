@@ -44,3 +44,27 @@ test('cuadra la edición de Sant Eloi por nombre y código TPV y conserva recuen
   assert.equal(resumenCampana({ ...campana, ventas: null }).previstas, null);
   assert.equal(resumenCampana({ ...campana, sobrantes: [] }).contadas, null);
 });
+
+
+test('calcula 855,80 euros de compras con precios unitarios', async () => {
+  const { importeCompra, agruparCompras, balanceEconomico } = await import('../src/lib/campanas.js');
+  const compras = [[30, '15,68'], [20, 15.52], [10, 6.25], [2, 6.25]].map(([cantidad, importe]) => ({ cantidad, importe, tipoImporte: 'unitario', proveedor: 'A' }));
+  assert.deepEqual(compras.map(importeCompra), [470.4, 310.4, 62.5, 12.5]);
+  assert.equal(agruparCompras(compras)[0].total, 855.8);
+  assert.equal(balanceEconomico({ compras, produccion: [], sobrantes: [], personal: [] }).compras, 855.8);
+});
+
+test('histórico conserva total original hasta confirmación explícita', async () => {
+  const { importeCompra, precioUnitarioCompra, balanceEconomico } = await import('../src/lib/campanas.js');
+  const fila = { cantidad: 30, importe: 15.68 };
+  assert.equal(importeCompra(fila), 15.68);
+  assert.equal(importeCompra({ ...fila, tipoImporte: 'total' }), 15.68);
+  assert.equal(importeCompra({ ...fila, tipoImporte: 'unitario' }), 470.4);
+  assert.equal(importeCompra({ cantidad: '', importe: 5, tipoImporte: 'unitario' }), null);
+  assert.equal(importeCompra({ cantidad: 3, importe: 0.335, tipoImporte: 'unitario' }), 1.01);
+  assert.equal(precioUnitarioCompra({ cantidad: 4, importe: '20', tipoImporte: 'total' }), 5);
+  const campana = { compras: [fila], produccion: [], sobrantes: [], personal: [{ coste: 10 }], ventas: { productos: [{ producto: 'A', unidades: 1, importe: 600 }] } };
+  assert.equal(balanceEconomico(campana).beneficio, null);
+  assert.equal(balanceEconomico({ ...campana, compras: [{ ...fila, tipoImporte: 'unitario' }] }).beneficio, 119.6);
+  assert.deepEqual(fila, { cantidad: 30, importe: 15.68 });
+});
